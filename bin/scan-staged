@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf 'usage: %s [--staged|--file PATH]\n' "${0##*/}"
+}
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -z ${repo_root:-} ]]; then
+  printf '%s\n' "secret-guard: run from inside a git work tree" >&2
+  exit 2
+fi
+
+# shellcheck source=../lib/patterns.sh
+source "$repo_root/lib/patterns.sh"
+# shellcheck source=../lib/allowlist.sh
+source "$repo_root/lib/allowlist.sh"
+shopt -s nocasematch
+
+scan_line() {
+  local label=$1
+  local line_no=$2
+  local line=$3
+  local pattern
+
+  if [[ $line == *"secret-guard:allow"* ]]; then
+    return 0
+  fi
+
+  for pattern in "${SECRET_PATTERNS[@]}"; do
+    if [[ $line =~ $pattern ]]; then
+      printf '%s:%s: potential secret matched: %s\n' "$label" "$line_no" "$pattern" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+scan_stream() {
+  local label=$1
+  local status=0
+  local line_no=0
+  local line
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line_no=$((line_no + 1))
+    if ! scan_line "$label" "$line_no" "$line"; then
+      status=1
+    fi
+  done
+  return "$status"
+}
+
+scan_file() {
+  local path=$1
+  if [[ ! -f $path ]]; then
+    return 0
+  fi
+  if ! grep -Iq . "$path" 2>/dev/null; then
+    return 0
+  fi
+  scan_stream "$path" < "$path"
+}
+
+scan_staged() {
+  local file
+  local status=0
+
+  while IFS= read -r -d '' file; do
+    if ! should_scan_path "$file"; then
+      continue
+    fi
+    if ! scan_stream "staged:$file" < <(git show ":$file" 2>/dev/null); then
+      status=1
+    fi
+  done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+  return "$status"
+}
+
+mode=${1:---staged}
+status=0
+
+case "$mode" in
+  --staged)
+    if ! scan_staged; then
+      status=1
+    fi
+    ;;
+  --file)
+    shift
+    if [[ $# -ne 1 ]]; then
+      usage
+      exit 2
+    fi
+    if ! scan_file "$1"; then
+      status=1
+    fi
+    ;;
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+if (( status != 0 )); then
+  printf '%s\n' "secret-guard: blocked; review findings above" >&2
+fi
+exit "$status"
